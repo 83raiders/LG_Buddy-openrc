@@ -260,6 +260,7 @@ struct NetworkTeardownPolicyInput {
 pub enum LifecycleEvent {
     Startup { mode: StartupMode },
     ShutdownRequested,
+    ShutdownCancelled,
     NetworkTeardownImminent { machine_sleep_pending: Option<bool> },
     MachinePreparingForSleep,
     MachineResumed,
@@ -270,6 +271,7 @@ impl LifecycleEvent {
         match event.kind {
             RuntimeEventKind::MachineStartup { mode } => Some(Self::Startup { mode }),
             RuntimeEventKind::MachineShutdownRequested => Some(Self::ShutdownRequested),
+            RuntimeEventKind::MachineShutdownCancelled => Some(Self::ShutdownCancelled),
             RuntimeEventKind::NetworkTeardownImminent {
                 machine_sleep_pending,
             } => Some(Self::NetworkTeardownImminent {
@@ -724,18 +726,148 @@ pub(crate) fn run_shutdown_with<W: Write, C: TvClient, R: RebootDetector>(
     run_shutdown_with_outcome(writer, config, tv_client, reboot_detector).map(|_| ())
 }
 
+/// How the caller already knows whether the pending shutdown is a reboot.
+///
+/// Used by the lifecycle daemon's `PrepareForShutdown` handler, where logind
+/// can report the operation type directly. The CLI `shutdown` command has no
+/// such knowledge and uses [`SystemctlRebootDetector`]-style detection via the
+/// trait-based entrypoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownRebootHint {
+    /// The caller knows the pending shutdown is a reboot; skip TV power-off.
+    Reboot,
+    /// The caller knows the pending shutdown is a power-off (or other
+    /// non-reboot shutdown); always consider powering the TV off.
+    PowerOff,
+}
+
 pub(crate) fn run_shutdown_with_outcome<W: Write, C: TvClient, R: RebootDetector>(
     writer: &mut W,
     config: &Config,
     tv_client: &C,
     reboot_detector: &R,
 ) -> Result<PolicyOutcome, RunError> {
-    let mut outcome = PolicyOutcome::new();
     let reboot_observation = match reboot_detector.is_reboot_pending() {
         Ok(true) => RebootObservation::Pending,
         Ok(false) => RebootObservation::NotPending,
         Err(err) => RebootObservation::Unknown(err.to_string()),
     };
+    run_shutdown_with_observation(writer, config, tv_client, reboot_observation)
+}
+
+/// Run the shutdown TV policy from a lifecycle `PrepareForShutdown` event.
+///
+/// `reboot_hint` is the operation type logind reported (`"reboot"` or
+/// `"poweroff"`), or `None` when it could not be determined and the caller's
+/// reboot detector should decide. Unlike the CLI `shutdown` command, this
+/// entrypoint tolerates a briefly unreachable TV (teardown is imminent and
+/// the device may still be inside its own shutdown sequence) by retrying the
+/// input query and power-off with the shared sleep-retry backoff.
+pub(crate) fn run_shutdown_for_prepare_for_shutdown<W: Write, C: TvClient, Sl: Sleeper>(
+    writer: &mut W,
+    config: &Config,
+    tv_client: &C,
+    sleeper: &Sl,
+    reboot_hint: Option<ShutdownRebootHint>,
+) -> Result<PolicyOutcome, RunError> {
+    let reboot_observation = match reboot_hint {
+        Some(ShutdownRebootHint::Reboot) => RebootObservation::Pending,
+        Some(ShutdownRebootHint::PowerOff) => RebootObservation::NotPending,
+        None => RebootObservation::Unknown(
+            "logind did not report a shutdown operation type".to_string(),
+        ),
+    };
+
+    let mut outcome = PolicyOutcome::new();
+    let reboot_decision = decide_shutdown_after_reboot(reboot_observation.clone());
+    match reboot_observation {
+        RebootObservation::Pending => {
+            writeln!(writer, "LG Buddy Shutdown: Reboot; ignoring")?;
+            outcome.merge(reboot_decision.outcome);
+            return Ok(outcome);
+        }
+        RebootObservation::NotPending => {}
+        RebootObservation::Unknown(detail) => {
+            writeln!(
+                writer,
+                "LG Buddy Shutdown: Could not determine reboot state. Continuing shutdown. {detail}"
+            )?;
+        }
+    }
+    outcome.merge(reboot_decision.outcome);
+
+    let tv = TvDevice::new(tv_client, config.tv_ip);
+    match query_current_input_with_retries(&tv, sleeper, SHUTDOWN_GET_INPUT_RETRIES) {
+        Ok(current_input) => {
+            let decision = decide_shutdown_after_input(
+                config.input,
+                TvInputObservation::Current(current_input.clone()),
+            );
+            match decision.next {
+                ShutdownNext::PowerOff => {
+                    writeln!(
+                        writer,
+                        "LG Buddy Shutdown: TV is on {}. Turning off for shutdown.",
+                        config.input.as_str()
+                    )?;
+                    outcome.merge(decision.outcome);
+                    let power_off = if retry_power_off(&tv, sleeper, SHUTDOWN_POWER_OFF_ATTEMPTS) {
+                        TvEffectObservation::Succeeded
+                    } else {
+                        TvEffectObservation::Failed("power_off failed after retries".to_string())
+                    };
+                    log_shutdown_power_off_result(writer, power_off.clone())?;
+                    outcome.merge(decide_shutdown_power_off_result(power_off));
+                }
+                ShutdownNext::Stop => {
+                    writeln!(
+                        writer,
+                        "LG Buddy Shutdown: TV is on {current_input} (not {}). Skipping.",
+                        config.input.as_str()
+                    )?;
+                    outcome.merge(decision.outcome);
+                }
+                ShutdownNext::QueryInput => unreachable!("input decision cannot request input"),
+            }
+        }
+        Err(err) => {
+            let decision = decide_shutdown_after_input(
+                config.input,
+                TvInputObservation::QueryFailed(err.to_string()),
+            );
+            writeln!(
+                writer,
+                "LG Buddy Shutdown: Could not query TV input. Proceeding with power_off."
+            )?;
+            outcome.merge(decision.outcome);
+            let power_off = if retry_power_off(&tv, sleeper, SHUTDOWN_POWER_OFF_ATTEMPTS) {
+                TvEffectObservation::Succeeded
+            } else {
+                TvEffectObservation::Failed("power_off failed after retries".to_string())
+            };
+            log_shutdown_power_off_result(writer, power_off.clone())?;
+            outcome.merge(decide_shutdown_power_off_result(power_off));
+        }
+    }
+
+    Ok(outcome)
+}
+
+const SHUTDOWN_GET_INPUT_RETRIES: u32 = 2;
+const SHUTDOWN_POWER_OFF_ATTEMPTS: u32 = 3;
+
+/// Run the shutdown TV policy with a caller-supplied reboot detection result.
+///
+/// Shared by the CLI `shutdown` entrypoint (which detects reboot pending via
+/// `systemctl`/the marker) and the lifecycle daemon's `PrepareForShutdown`
+/// handler (which gets the operation type from logind and can retry).
+fn run_shutdown_with_observation<W: Write, C: TvClient>(
+    writer: &mut W,
+    config: &Config,
+    tv_client: &C,
+    reboot_observation: RebootObservation,
+) -> Result<PolicyOutcome, RunError> {
+    let mut outcome = PolicyOutcome::new();
     let reboot_decision = decide_shutdown_after_reboot(reboot_observation.clone());
     match reboot_observation {
         RebootObservation::Pending => {
@@ -1819,8 +1951,8 @@ mod tests {
         decide_system_sleep_attempt_start, decide_system_sleep_cycle_outcome,
         decide_system_sleep_power_off_result, handle_network_teardown_with_outcome,
         handle_system_suspend_with_outcome, nm_online_status_result,
-        restore_after_system_sleep_with_outcome, run_shutdown_with_outcome,
-        run_startup_with_outcome, LifecycleEvent, NetworkTeardownDeps, NetworkTeardownNext,
+        restore_after_system_sleep_with_outcome, run_shutdown_for_prepare_for_shutdown,
+        run_shutdown_with_outcome, run_startup_with_outcome, ShutdownRebootHint, LifecycleEvent, NetworkTeardownDeps, NetworkTeardownNext,
         NetworkTeardownPolicyInput, NetworkWaiter, RebootDetector, RebootObservation, RestoreNext,
         ShutdownNext, Sleeper, StartupDeps, StartupRoute, SuspendRailDisposition,
         SystemSleepAttemptNext, SystemSleepNext, SystemSleepPowerOffContext, TvEffectObservation,
@@ -2811,6 +2943,124 @@ mod tests {
         assert!(outcome.no_actions.is_empty());
         assert!(outcome.state_transitions.is_empty());
         assert_call_commands(&mock, &["get_input", "power_off"]);
+    }
+
+    #[test]
+    fn prepare_for_shutdown_hint_reboot_ignores_tv() {
+        let mock = MockBscpylgtv::new("lifecycle-prepare-shutdown-reboot-tv");
+        mock.set_input("HDMI_1");
+        let client = client_for_mock(&mock);
+        let sleeper = RecordingSleeper::default();
+        let mut output = Vec::new();
+
+        let outcome = run_shutdown_for_prepare_for_shutdown(
+            &mut output,
+            &sample_config(HdmiInput::Hdmi1),
+            &client,
+            &sleeper,
+            Some(ShutdownRebootHint::Reboot),
+        )
+        .expect("shutdown should succeed");
+
+        let rendered = String::from_utf8(output).expect("utf8");
+        assert!(rendered.contains("Reboot; ignoring"), "output: {rendered}");
+        assert!(mock.calls().is_empty());
+        assert!(outcome.actions.is_empty());
+    }
+
+    #[test]
+    fn prepare_for_shutdown_hint_poweroff_powers_off_configured_input() {
+        let mock = MockBscpylgtv::new("lifecycle-prepare-shutdown-poweroff-tv");
+        mock.set_input("HDMI_1");
+        let client = client_for_mock(&mock);
+        let sleeper = RecordingSleeper::default();
+        let mut output = Vec::new();
+
+        let outcome = run_shutdown_for_prepare_for_shutdown(
+            &mut output,
+            &sample_config(HdmiInput::Hdmi1),
+            &client,
+            &sleeper,
+            Some(ShutdownRebootHint::PowerOff),
+        )
+        .expect("shutdown should succeed");
+
+        let rendered = String::from_utf8(output).expect("utf8");
+        assert!(rendered.contains("Turning off for shutdown"), "output: {rendered}");
+        assert_call_commands(&mock, &["get_input", "power_off"]);
+        assert_eq!(
+            outcome
+                .actions
+                .iter()
+                .map(|action| action.kind)
+                .collect::<Vec<_>>(),
+            vec![ActionKind::TvShutdownPowerOff]
+        );
+    }
+
+    #[test]
+    fn prepare_for_shutdown_retries_power_off_after_transient_failure() {
+        let mock = MockBscpylgtv::new("lifecycle-prepare-shutdown-retry-tv");
+        mock.set_input("HDMI_1");
+        mock.queue_error("power_off", 1, "Connection attempt: 2\n");
+        mock.queue_error("power_off", 1, "Connection attempt: 2\n");
+        let client = client_for_mock(&mock);
+        let sleeper = RecordingSleeper::default();
+        let mut output = Vec::new();
+
+        run_shutdown_for_prepare_for_shutdown(
+            &mut output,
+            &sample_config(HdmiInput::Hdmi1),
+            &client,
+            &sleeper,
+            Some(ShutdownRebootHint::PowerOff),
+        )
+        .expect("shutdown should succeed");
+
+        let rendered = String::from_utf8(output).expect("utf8");
+        assert!(rendered.contains("Turning off for shutdown"), "output: {rendered}");
+        assert!(
+            !rendered.contains("power_off failed"),
+            "retry should eventually succeed, output: {rendered}"
+        );
+        assert_eq!(
+            mock.calls()
+                .iter()
+                .map(|call| call.command.as_str())
+                .collect::<Vec<_>>(),
+            vec!["get_input", "power_off", "power_off", "power_off"]
+        );
+        assert_eq!(sleeper.durations().len(), 2);
+    }
+
+    #[test]
+    fn prepare_for_shutdown_retries_transient_input_query_failure() {
+        let mock = MockBscpylgtv::new("lifecycle-prepare-shutdown-input-retry-tv");
+        mock.set_input("HDMI_1");
+        mock.queue_error("get_input", 1, "Connection attempt: 2\n");
+        let client = client_for_mock(&mock);
+        let sleeper = RecordingSleeper::default();
+        let mut output = Vec::new();
+
+        run_shutdown_for_prepare_for_shutdown(
+            &mut output,
+            &sample_config(HdmiInput::Hdmi1),
+            &client,
+            &sleeper,
+            Some(ShutdownRebootHint::PowerOff),
+        )
+        .expect("shutdown should succeed");
+
+        let rendered = String::from_utf8(output).expect("utf8");
+        assert!(rendered.contains("Turning off for shutdown"), "output: {rendered}");
+        assert_eq!(
+            mock.calls()
+                .iter()
+                .map(|call| call.command.as_str())
+                .collect::<Vec<_>>(),
+            vec!["get_input", "get_input", "power_off"]
+        );
+        assert_eq!(sleeper.durations().len(), 1);
     }
 
     fn sample_config(input: HdmiInput) -> Config {

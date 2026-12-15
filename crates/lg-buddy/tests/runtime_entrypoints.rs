@@ -701,6 +701,74 @@ fn run_lifecycle_monitor_uses_logind_sleep_signal_for_pre_sleep_power_off() {
     assert!(output.contains("Released logind sleep delay inhibitor"));
 }
 
+#[test]
+fn run_lifecycle_monitor_powers_off_tv_on_logind_prepare_for_shutdown() {
+    let mut env = TestEnv::new();
+    let logind = MockSystemLogind::new("entrypoint-lifecycle-logind-shutdown");
+    logind.reset();
+    let mock = MockBscpylgtv::new("entrypoint-lifecycle-shutdown-tv");
+    mock.set_input("HDMI_2");
+    let wrapper = mock.command_wrapper("entrypoint-lifecycle-shutdown-wrapper");
+
+    let config = TestConfigFile::new("entrypoint-lifecycle-shutdown-config");
+    config.write_sample("HDMI_2");
+
+    let runtime = RuntimeStateLayout::new("entrypoint-lifecycle-shutdown-runtime");
+
+    env.set("DBUS_SYSTEM_BUS_ADDRESS", logind.address());
+    env.set("LG_BUDDY_CONFIG", config.path());
+    env.set("LG_BUDDY_BSCPYLGTV_COMMAND", wrapper.path());
+    env.set("LG_BUDDY_SYSTEM_RUNTIME_DIR", runtime.system_dir());
+    env.set("LG_BUDDY_SLEEP_RETRY_DELAY_SECS", "0");
+    env.set("LG_BUDDY_LIFECYCLE_MONITOR_TEST_EVENT_LIMIT", "1");
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let lifecycle_thread = thread::spawn(move || {
+        let mut output = Vec::new();
+        let result = run_command(Command::Lifecycle, &mut output).map_err(|err| err.to_string());
+        done_tx
+            .send((result, output))
+            .expect("send lifecycle result");
+    });
+
+    wait_until(Duration::from_secs(4), || {
+        let calls = mock.calls();
+        let power_off_count = calls
+            .iter()
+            .filter(|call| call.command == "power_off")
+            .count();
+
+        if power_off_count == 0 {
+            logind.queue_prepare_for_shutdown_signal(true);
+        }
+
+        power_off_count == 1
+    });
+
+    assert_eq!(
+        mock.calls()
+            .iter()
+            .map(|call| call.command.as_str())
+            .collect::<Vec<_>>(),
+        vec!["get_input", "power_off"]
+    );
+
+    let (result, output) = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("lifecycle monitor should exit after test event limit");
+    lifecycle_thread
+        .join()
+        .expect("join lifecycle monitor thread");
+    result.expect("lifecycle monitor should succeed");
+
+    let output = String::from_utf8(output).expect("utf8 output");
+    assert!(output.contains("Using logind system lifecycle source"));
+    assert!(output.contains("PrepareForShutdown(true)"));
+    assert!(output.contains("Acquired logind shutdown delay inhibitor"));
+    assert!(output.contains("Turning off for shutdown"));
+    assert!(output.contains("Released logind shutdown delay inhibitor"));
+}
+
 fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + timeout;
     loop {

@@ -508,7 +508,9 @@ pub struct MockSystemLogind {
 #[derive(Debug, Default)]
 struct MockSystemLogindState {
     preparing_for_sleep: bool,
+    preparing_for_shutdown: bool,
     prepare_for_sleep_signals: VecDeque<bool>,
+    prepare_for_shutdown_signals: VecDeque<bool>,
 }
 
 #[allow(dead_code)]
@@ -531,7 +533,9 @@ impl MockSystemLogind {
     pub fn reset(&self) {
         self.patch_state(|state| {
             state.preparing_for_sleep = false;
+            state.preparing_for_shutdown = false;
             state.prepare_for_sleep_signals.clear();
+            state.prepare_for_shutdown_signals.clear();
         });
     }
 
@@ -541,6 +545,14 @@ impl MockSystemLogind {
 
     pub fn queue_prepare_for_sleep_signal(&self, value: bool) {
         self.patch_state(|state| state.prepare_for_sleep_signals.push_back(value));
+    }
+
+    pub fn queue_prepare_for_shutdown_signal(&self, value: bool) {
+        self.patch_state(|state| state.prepare_for_shutdown_signals.push_back(value));
+    }
+
+    pub fn set_preparing_for_shutdown(&self, value: bool) {
+        self.patch_state(|state| state.preparing_for_shutdown = value);
     }
 
     fn patch_state<F>(&self, f: F)
@@ -754,15 +766,23 @@ fn spawn_mock_logind_service(
                             return Err(MethodErr::no_interface(&interface_name));
                         }
 
-                        if property_name != "PreparingForSleep" {
-                            return Err(MethodErr::no_property(&property_name));
+                        match property_name.as_str() {
+                            "PreparingForSleep" => {
+                                let preparing_for_sleep = state
+                                    .lock()
+                                    .expect("mock logind state lock")
+                                    .preparing_for_sleep;
+                                Ok((DbusVariant(preparing_for_sleep),))
+                            }
+                            "PreparingForShutdown" => {
+                                let preparing_for_shutdown = state
+                                    .lock()
+                                    .expect("mock logind state lock")
+                                    .preparing_for_shutdown;
+                                Ok((DbusVariant(preparing_for_shutdown),))
+                            }
+                            other => Err(MethodErr::no_property(other)),
                         }
-
-                        let preparing_for_sleep = state
-                            .lock()
-                            .expect("mock logind state lock")
-                            .preparing_for_sleep;
-                        Ok((DbusVariant(preparing_for_sleep),))
                     },
                 );
             });
@@ -818,21 +838,24 @@ fn emit_queued_mock_logind_signal(
     connection: &DbusConnection,
     state: &Arc<Mutex<MockSystemLogindState>>,
 ) {
-    let signal = {
+    let (member, value) = {
         let mut state = state.lock().expect("mock logind state lock");
-        state.prepare_for_sleep_signals.pop_front()
-    };
-    let Some(preparing_for_sleep) = signal else {
-        return;
+        if let Some(value) = state.prepare_for_sleep_signals.pop_front() {
+            ("PrepareForSleep", value)
+        } else if let Some(value) = state.prepare_for_shutdown_signals.pop_front() {
+            ("PrepareForShutdown", value)
+        } else {
+            return;
+        }
     };
 
     let message = DbusMessage::new_signal(
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
-        "PrepareForSleep",
+        member,
     )
-    .expect("create mock PrepareForSleep signal")
-    .append1(preparing_for_sleep);
+    .expect("create mock logind signal")
+    .append1(value);
 
     let _ = connection.send(message);
 }

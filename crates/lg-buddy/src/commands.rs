@@ -465,6 +465,36 @@ pub fn run_shutdown<W: Write>(writer: &mut W) -> Result<(), RunError> {
     lifecycle::run_shutdown_with(writer, &config, &tv_client, &reboot_detector)
 }
 
+/// Run the TV power-off policy for a logind `PrepareForShutdown(true)` event
+/// from the lifecycle daemon.
+///
+/// `reboot_hint` is the logind-reported shutdown operation type (`"reboot"`
+/// or `"poweroff"`), or `None` if it was unavailable (in which case the
+/// `systemctl` reboot detector decides). A briefly unreachable TV is retried
+/// before giving up so a shutdown request that races NIC teardown still gets
+/// a chance to power the TV off.
+pub fn run_prepare_for_shutdown<W: Write>(
+    writer: &mut W,
+    reboot_hint: Option<lifecycle::ShutdownRebootHint>,
+) -> Result<(), RunError> {
+    let config_path = resolve_config_path_from_env().map_err(RunError::ConfigPath)?;
+    let config = load_config(&config_path).map_err(RunError::Config)?;
+    let tv_client = build_tv_client(
+        &config_path,
+        config.tv_ip,
+        TvClientBuildOptions::production(),
+    )?;
+    let sleeper = ThreadSleeper;
+    lifecycle::run_shutdown_for_prepare_for_shutdown(
+        writer,
+        &config,
+        &tv_client,
+        &sleeper,
+        reboot_hint,
+    )
+    .map(|_| ())
+}
+
 pub fn run_screen_on<W: Write>(writer: &mut W) -> Result<(), RunError> {
     crate::screen::run_screen_on_from_env(writer)
 }

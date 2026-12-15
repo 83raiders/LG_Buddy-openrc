@@ -12,6 +12,8 @@ pub const LOGIND_INHIBIT_WHO: &str = "LG Buddy";
 pub const LOGIND_INHIBIT_WHY: &str = "Handle LG TV power state around system sleep";
 const DBUS_PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 
+pub const LOGIND_INHIBIT_WHY_SHUTDOWN: &str = "Handle LG TV power state around system shutdown";
+
 pub fn logind_signal_match() -> BusSignalMatch<'static> {
     BusSignalMatch {
         sender: None,
@@ -21,8 +23,23 @@ pub fn logind_signal_match() -> BusSignalMatch<'static> {
     }
 }
 
+pub fn logind_shutdown_signal_match() -> BusSignalMatch<'static> {
+    BusSignalMatch {
+        sender: None,
+        path: Some(LOGIND_MANAGER_PATH),
+        interface: Some(LOGIND_MANAGER_INTERFACE),
+        member: Some("PrepareForShutdown"),
+    }
+}
+
 pub fn add_logind_signal_match(bus: &mut impl SessionBusClient) -> Result<(), SessionBusError> {
     bus.add_signal_match(logind_signal_match())
+}
+
+pub fn add_logind_shutdown_signal_match(
+    bus: &mut impl SessionBusClient,
+) -> Result<(), SessionBusError> {
+    bus.add_signal_match(logind_shutdown_signal_match())
 }
 
 pub fn map_prepare_for_sleep_signal(signal: &BusSignal) -> Option<RuntimeEvent> {
@@ -39,6 +56,42 @@ pub fn map_prepare_for_sleep_signal(signal: &BusSignal) -> Option<RuntimeEvent> 
         }
         _ => None,
     }
+}
+
+/// Map a logind `PrepareForShutdown(bool)` signal.
+///
+/// `true` means logind has started a reboot or poweroff and is waiting for
+/// shutdown delay inhibitors; `false` means the operation was cancelled.
+pub fn map_prepare_for_shutdown_signal(signal: &BusSignal) -> Option<RuntimeEvent> {
+    if signal.path != LOGIND_MANAGER_PATH
+        || signal.interface != LOGIND_MANAGER_INTERFACE
+        || signal.member != "PrepareForShutdown"
+    {
+        return None;
+    }
+
+    match signal.body.as_slice() {
+        [BusValue::Bool(preparing)] => {
+            Some(RuntimeEvent::from_logind_prepare_for_shutdown(*preparing))
+        }
+        _ => None,
+    }
+}
+
+/// Map any logind lifecycle signal handled by LG Buddy.
+///
+/// Recognises both `PrepareForSleep` and `PrepareForShutdown` (with or without
+/// metadata). Returns `None` for unrelated or malformed signals.
+pub fn map_logind_lifecycle_signal(signal: &BusSignal) -> Option<RuntimeEvent> {
+    if signal.path != LOGIND_MANAGER_PATH || signal.interface != LOGIND_MANAGER_INTERFACE {
+        return None;
+    }
+
+    if let Some(event) = map_prepare_for_sleep_signal(signal) {
+        return Some(event);
+    }
+
+    map_prepare_for_shutdown_signal(signal)
 }
 
 pub fn acquire_sleep_delay_inhibitor(
@@ -61,7 +114,79 @@ pub fn acquire_sleep_delay_inhibitor(
     .single_unix_fd()
 }
 
+pub fn acquire_shutdown_delay_inhibitor(
+    bus: &mut impl SessionBusClient,
+) -> Result<OwnedFd, SessionBusError> {
+    bus.call_method(
+        BusMethodCall::new(
+            LOGIND_SERVICE_NAME,
+            LOGIND_MANAGER_PATH,
+            LOGIND_MANAGER_INTERFACE,
+            "Inhibit",
+        )
+        .with_body(vec![
+            BusValue::String("shutdown".to_string()),
+            BusValue::String(LOGIND_INHIBIT_WHO.to_string()),
+            BusValue::String(LOGIND_INHIBIT_WHY_SHUTDOWN.to_string()),
+            BusValue::String("delay".to_string()),
+        ]),
+    )?
+    .single_unix_fd()
+}
+
 pub fn preparing_for_sleep(bus: &mut impl SessionBusClient) -> Result<bool, SessionBusError> {
+    read_logind_bool_property(bus, "PreparingForSleep")
+}
+
+pub fn preparing_for_shutdown(bus: &mut impl SessionBusClient) -> Result<bool, SessionBusError> {
+    read_logind_bool_property(bus, "PreparingForShutdown")
+}
+
+/// Return whether the pending shutdown is a reboot (as opposed to poweroff).
+///
+/// Reads `PreparingForShutdownWithMetadata` on elogind/logind, whose
+/// `"type"` entry is `"reboot"` or `"poweroff"`. Returns `None` when the
+/// property is unavailable or does not carry a recognized type so callers can
+/// fall back to their own reboot detection.
+pub fn shutdown_operation_type(
+    bus: &mut impl SessionBusClient,
+) -> Result<Option<String>, SessionBusError> {
+    let reply = bus.call_method(
+        BusMethodCall::new(
+            LOGIND_SERVICE_NAME,
+            LOGIND_MANAGER_PATH,
+            DBUS_PROPERTIES_INTERFACE,
+            "Get",
+        )
+        .with_body(vec![
+            BusValue::String(LOGIND_MANAGER_INTERFACE.to_string()),
+            BusValue::String("PreparingForShutdownWithMetadata".to_string()),
+        ]),
+    )?;
+
+    let Some(BusValue::Variant(value)) = reply.body.first() else {
+        return Ok(None);
+    };
+    let BusValue::String(metadata_json) = value.as_ref() else {
+        return Ok(None);
+    };
+
+    Ok(parse_shutdown_metadata_type(metadata_json))
+}
+
+fn parse_shutdown_metadata_type(metadata_json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(metadata_json).ok()?;
+    let operation_type = value.get("type")?.as_str()?.trim();
+    if operation_type.is_empty() {
+        return None;
+    }
+    Some(operation_type.to_string())
+}
+
+fn read_logind_bool_property(
+    bus: &mut impl SessionBusClient,
+    property: &str,
+) -> Result<bool, SessionBusError> {
     bus.call_method(
         BusMethodCall::new(
             LOGIND_SERVICE_NAME,
@@ -71,7 +196,7 @@ pub fn preparing_for_sleep(bus: &mut impl SessionBusClient) -> Result<bool, Sess
         )
         .with_body(vec![
             BusValue::String(LOGIND_MANAGER_INTERFACE.to_string()),
-            BusValue::String("PreparingForSleep".to_string()),
+            BusValue::String(property.to_string()),
         ]),
     )?
     .single_bool()
@@ -80,11 +205,14 @@ pub fn preparing_for_sleep(bus: &mut impl SessionBusClient) -> Result<bool, Sess
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_sleep_delay_inhibitor, add_logind_signal_match, logind_signal_match,
-        map_prepare_for_sleep_signal, LOGIND_INHIBIT_WHO, LOGIND_INHIBIT_WHY,
-        LOGIND_MANAGER_INTERFACE, LOGIND_MANAGER_PATH, LOGIND_SERVICE_NAME,
+        acquire_shutdown_delay_inhibitor, acquire_sleep_delay_inhibitor,
+        add_logind_shutdown_signal_match, add_logind_signal_match, logind_shutdown_signal_match,
+        logind_signal_match, map_logind_lifecycle_signal, map_prepare_for_shutdown_signal,
+        map_prepare_for_sleep_signal, shutdown_operation_type, LOGIND_INHIBIT_WHY_SHUTDOWN,
+        LOGIND_INHIBIT_WHO, LOGIND_INHIBIT_WHY, LOGIND_MANAGER_INTERFACE, LOGIND_MANAGER_PATH,
+        LOGIND_SERVICE_NAME,
     };
-    use super::{preparing_for_sleep, DBUS_PROPERTIES_INTERFACE};
+    use super::{preparing_for_shutdown, preparing_for_sleep, DBUS_PROPERTIES_INTERFACE};
     use crate::events::{EventSource, RuntimeEvent, RuntimeEventKind};
     use crate::session_bus::{
         BusMethodCall, BusReply, BusSignal, BusSignalMatch, BusValue, SessionBusClient,
@@ -307,5 +435,184 @@ mod tests {
                 actual: "string",
             }
         );
+    }
+
+    fn prepare_for_shutdown_signal(value: bool) -> BusSignal {
+        BusSignal::new(
+            LOGIND_MANAGER_PATH,
+            LOGIND_MANAGER_INTERFACE,
+            "PrepareForShutdown",
+        )
+        .with_sender(LOGIND_SERVICE_NAME)
+        .with_body(vec![BusValue::Bool(value)])
+    }
+
+    #[test]
+    fn prepare_for_shutdown_true_maps_to_machine_shutdown_requested() {
+        assert_eq!(
+            map_prepare_for_shutdown_signal(&prepare_for_shutdown_signal(true)),
+            Some(RuntimeEvent::new(
+                EventSource::LinuxLogind,
+                RuntimeEventKind::MachineShutdownRequested
+            ))
+        );
+    }
+
+    #[test]
+    fn prepare_for_shutdown_false_maps_to_machine_shutdown_cancelled() {
+        assert_eq!(
+            map_prepare_for_shutdown_signal(&prepare_for_shutdown_signal(false)),
+            Some(RuntimeEvent::new(
+                EventSource::LinuxLogind,
+                RuntimeEventKind::MachineShutdownCancelled
+            ))
+        );
+    }
+
+    #[test]
+    fn malformed_prepare_for_shutdown_is_ignored() {
+        let malformed = BusSignal::new(
+            LOGIND_MANAGER_PATH,
+            LOGIND_MANAGER_INTERFACE,
+            "PrepareForShutdown",
+        )
+        .with_body(vec![BusValue::String("true".to_string())]);
+        assert_eq!(map_prepare_for_shutdown_signal(&malformed), None);
+    }
+
+    #[test]
+    fn lifecycle_mapper_handles_both_sleep_and_shutdown_signals() {
+        assert_eq!(
+            map_logind_lifecycle_signal(&prepare_for_sleep_signal(true)),
+            Some(RuntimeEvent::new(
+                EventSource::LinuxLogind,
+                RuntimeEventKind::MachinePreparingForSleep
+            ))
+        );
+        assert_eq!(
+            map_logind_lifecycle_signal(&prepare_for_shutdown_signal(true)),
+            Some(RuntimeEvent::new(
+                EventSource::LinuxLogind,
+                RuntimeEventKind::MachineShutdownRequested
+            ))
+        );
+        let unrelated = BusSignal::new(LOGIND_MANAGER_PATH, LOGIND_MANAGER_INTERFACE, "Lock");
+        assert_eq!(map_logind_lifecycle_signal(&unrelated), None);
+    }
+
+    #[test]
+    fn logind_shutdown_signal_match_targets_prepare_for_shutdown() {
+        assert_eq!(
+            logind_shutdown_signal_match(),
+            BusSignalMatch {
+                sender: None,
+                path: Some(LOGIND_MANAGER_PATH),
+                interface: Some(LOGIND_MANAGER_INTERFACE),
+                member: Some("PrepareForShutdown"),
+            }
+        );
+    }
+
+    #[test]
+    fn add_logind_shutdown_signal_match_registers_match() {
+        let mut bus = FakeBus::default();
+        add_logind_shutdown_signal_match(&mut bus).expect("add shutdown signal match");
+        assert_eq!(
+            bus.matches,
+            vec![OwnedBusSignalMatch::from(logind_shutdown_signal_match())]
+        );
+    }
+
+    #[test]
+    fn acquire_shutdown_delay_inhibitor_calls_logind_inhibit_for_shutdown() {
+        let mut pipe_fds = [0; 2];
+        let pipe_result = unsafe { libc::pipe(pipe_fds.as_mut_ptr()) };
+        assert_eq!(pipe_result, 0, "test pipe should be created");
+
+        let mut bus = FakeBus::default();
+        bus.replies
+            .push_back(BusReply::new(vec![BusValue::UnixFd(pipe_fds[0])]));
+
+        let inhibitor = acquire_shutdown_delay_inhibitor(&mut bus)
+            .expect("acquire shutdown delay inhibitor");
+
+        assert_eq!(inhibitor.as_raw_fd(), pipe_fds[0]);
+        assert_eq!(
+            bus.calls,
+            vec![(
+                LOGIND_SERVICE_NAME.to_string(),
+                LOGIND_MANAGER_PATH.to_string(),
+                LOGIND_MANAGER_INTERFACE.to_string(),
+                "Inhibit".to_string(),
+                vec![
+                    BusValue::String("shutdown".to_string()),
+                    BusValue::String(LOGIND_INHIBIT_WHO.to_string()),
+                    BusValue::String(LOGIND_INHIBIT_WHY_SHUTDOWN.to_string()),
+                    BusValue::String("delay".to_string()),
+                ],
+            )]
+        );
+
+        drop(inhibitor);
+        unsafe {
+            libc::close(pipe_fds[1]);
+        }
+    }
+
+    #[test]
+    fn preparing_for_shutdown_reads_logind_property() {
+        let mut bus = FakeBus::default();
+        bus.replies
+            .push_back(BusReply::new(vec![BusValue::Variant(Box::new(
+                BusValue::Bool(true),
+            ))]));
+
+        let preparing = preparing_for_shutdown(&mut bus).expect("read PreparingForShutdown");
+        assert!(preparing);
+        assert_eq!(
+            bus.calls,
+            vec![(
+                LOGIND_SERVICE_NAME.to_string(),
+                LOGIND_MANAGER_PATH.to_string(),
+                DBUS_PROPERTIES_INTERFACE.to_string(),
+                "Get".to_string(),
+                vec![
+                    BusValue::String(LOGIND_MANAGER_INTERFACE.to_string()),
+                    BusValue::String("PreparingForShutdown".to_string()),
+                ],
+            )]
+        );
+    }
+
+    #[test]
+    fn shutdown_operation_type_parses_reboot_and_poweroff_metadata() {
+        for (operation_type, expected) in [("reboot", "reboot"), ("poweroff", "poweroff")] {
+            let mut bus = FakeBus::default();
+            bus.replies
+                .push_back(BusReply::new(vec![BusValue::Variant(Box::new(
+                    BusValue::String(format!(r#"{{"preparing":true,"type":"{operation_type}"}}"#)),
+                ))]));
+            assert_eq!(
+                shutdown_operation_type(&mut bus).expect("read metadata"),
+                Some(expected.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_operation_type_returns_none_for_missing_or_malformed_metadata() {
+        let mut bus = FakeBus::default();
+        bus.replies
+            .push_back(BusReply::new(vec![BusValue::Variant(Box::new(
+                BusValue::Bool(false),
+            ))]));
+        assert_eq!(shutdown_operation_type(&mut bus).expect("read metadata"), None);
+
+        let mut bus = FakeBus::default();
+        bus.replies
+            .push_back(BusReply::new(vec![BusValue::Variant(Box::new(
+                BusValue::String("not json".to_string()),
+            ))]));
+        assert_eq!(shutdown_operation_type(&mut bus).expect("read metadata"), None);
     }
 }

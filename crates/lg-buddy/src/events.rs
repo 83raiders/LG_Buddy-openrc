@@ -30,6 +30,21 @@ impl RuntimeEvent {
         Self::new(EventSource::LinuxLogind, kind)
     }
 
+    /// Map logind `PrepareForShutdown(bool)` to a runtime event.
+    ///
+    /// `true` becomes `MachineShutdownRequested` (the system is going down;
+    /// the lifecycle daemon holds a shutdown delay inhibitor while it runs the
+    /// TV power-off decision). `false` cancels the request.
+    pub const fn from_logind_prepare_for_shutdown(preparing: bool) -> Self {
+        let kind = if preparing {
+            RuntimeEventKind::MachineShutdownRequested
+        } else {
+            RuntimeEventKind::MachineShutdownCancelled
+        };
+
+        Self::new(EventSource::LinuxLogind, kind)
+    }
+
     pub const fn network_teardown_imminent(machine_sleep_pending: Option<bool>) -> Self {
         Self::new(
             EventSource::LinuxNetworkManager,
@@ -55,6 +70,7 @@ pub enum EventSource {
 pub enum RuntimeEventKind {
     MachineStartup { mode: StartupMode },
     MachineShutdownRequested,
+    MachineShutdownCancelled,
     MachinePreparingForSleep,
     MachineResumed,
     NetworkTeardownImminent { machine_sleep_pending: Option<bool> },

@@ -44,7 +44,8 @@ use crate::sources::desktop::gnome::{
     GNOME_SCREEN_SAVER_PATH, GNOME_SHELL_NAME,
 };
 use crate::sources::linux::logind::{
-    acquire_sleep_delay_inhibitor, add_logind_signal_match, map_prepare_for_sleep_signal,
+    acquire_sleep_delay_inhibitor, add_logind_shutdown_signal_match, add_logind_signal_match,
+    map_logind_lifecycle_signal,
 };
 use crate::RunError;
 
@@ -82,6 +83,19 @@ pub trait SessionActionExecutor {
         write_command_output(writer, &output)?;
         Ok(())
     }
+
+    /// Run the TV shutdown decision for a logind `PrepareForShutdown(true)`
+    /// event. `reboot_hint` carries the logind-reported operation type when
+    /// known (`"reboot"` / `"poweroff"`).
+    fn before_shutdown<W: Write>(
+        &mut self,
+        writer: &mut W,
+        _event: RuntimeEvent,
+        _reboot_hint: Option<crate::lifecycle::ShutdownRebootHint>,
+    ) -> Result<(), RunError> {
+        let _ = writer;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -110,6 +124,15 @@ impl SessionActionExecutor for RuntimeActionExecutor {
         _event: RuntimeEvent,
     ) -> Result<(), RunError> {
         run_system_resume(writer)
+    }
+
+    fn before_shutdown<W: Write>(
+        &mut self,
+        writer: &mut W,
+        _event: RuntimeEvent,
+        reboot_hint: Option<crate::lifecycle::ShutdownRebootHint>,
+    ) -> Result<(), RunError> {
+        crate::commands::run_prepare_for_shutdown(writer, reboot_hint)
     }
 }
 
@@ -258,6 +281,30 @@ impl<E: SessionActionExecutor> SessionEventDispatcher<E> {
         Ok(())
     }
 
+    fn dispatch_before_shutdown<W: Write>(
+        &mut self,
+        writer: &mut W,
+        event: RuntimeEvent,
+        reboot_hint: Option<crate::lifecycle::ShutdownRebootHint>,
+    ) -> Result<(), SessionRunnerError>
+    where
+        E: SessionActionExecutor,
+    {
+        writeln!(
+            writer,
+            "LG Buddy Lifecycle: logind shutdown requested; running TV shutdown policy."
+        )?;
+        writer.flush()?;
+        match self.executor.before_shutdown(writer, event, reboot_hint) {
+            Ok(()) => {}
+            Err(err) => writeln!(
+                writer,
+                "LG Buddy Lifecycle: shutdown TV policy failed. {err}"
+            )?,
+        }
+        Ok(())
+    }
+
     fn dispatch_lifecycle_event<W: Write>(
         &mut self,
         writer: &mut W,
@@ -344,6 +391,10 @@ fn run_lifecycle_monitor_with_bus<W: Write, E: SessionActionExecutor>(
         backend: ScreenBackend::Auto,
         message: format!("failed to subscribe to logind lifecycle signals: {err}"),
     })?;
+    add_logind_shutdown_signal_match(bus).map_err(|err| SessionRunnerError::Failed {
+        backend: ScreenBackend::Auto,
+        message: format!("failed to subscribe to logind shutdown signals: {err}"),
+    })?;
     let mut dispatcher = SessionEventDispatcher::new(executor);
 
     writeln!(
@@ -360,6 +411,12 @@ fn run_lifecycle_monitor_with_bus<W: Write, E: SessionActionExecutor>(
         &mut sleep_inhibitor,
         waiting_for_resume,
     )?;
+
+    // Shutdown delay inhibitor: taken when PrepareForShutdown(true) arrives so
+    // the TV power-off decision runs while the network is still up, before
+    // OpenRC tears services down. Released as soon as the dispatch finishes
+    // (or when a cancelled PrepareForShutdown(false) arrives).
+    let mut shutdown_inhibitor: Option<OwnedFd> = None;
 
     let started = Instant::now();
     let test_timeout = resolve_lifecycle_monitor_test_timeout();
@@ -398,7 +455,7 @@ fn run_lifecycle_monitor_with_bus<W: Write, E: SessionActionExecutor>(
             continue;
         };
 
-        let Some(event) = map_prepare_for_sleep_signal(&signal) else {
+        let Some(event) = map_logind_lifecycle_signal(&signal) else {
             continue;
         };
 
@@ -439,6 +496,53 @@ fn run_lifecycle_monitor_with_bus<W: Write, E: SessionActionExecutor>(
                     release_lifecycle_sleep_delay_inhibitor(writer, &mut sleep_inhibitor);
                 dispatch_result?;
                 release_result?;
+            }
+            Some(LifecycleEvent::ShutdownRequested) => {
+                // Take the shutdown delay inhibitor first so logind waits for
+                // the TV decision while the network is still configured.
+                if shutdown_inhibitor.is_none() {
+                    match acquire_shutdown_delay_inhibitor(bus) {
+                        Ok(inhibitor) => {
+                            shutdown_inhibitor = Some(inhibitor);
+                            writeln!(
+                                writer,
+                                "LG Buddy Lifecycle: Acquired logind shutdown delay inhibitor."
+                            )?;
+                        }
+                        Err(err) => {
+                            writeln!(
+                                writer,
+                                "LG Buddy Lifecycle: could not acquire logind shutdown delay inhibitor: {err}"
+                            )?;
+                        }
+                    }
+                }
+
+                // Ask logind what kind of shutdown this is (reboot vs
+                // poweroff) so the TV is not power-cycled on reboot.
+                let reboot_hint = shutdown_reboot_hint_for_pending_shutdown(bus);
+                writeln!(
+                    writer,
+                    "LG Buddy Lifecycle: logind PrepareForShutdown(true); checking TV state before shutdown."
+                )?;
+                writer.flush()?;
+                let dispatch_result = dispatcher.dispatch_before_shutdown(writer, event, reboot_hint);
+
+                // Release the shutdown delay inhibitor regardless of the
+                // dispatch outcome so shutdown is never blocked.
+                if shutdown_inhibitor.take().is_some() {
+                    let _ = release_shutdown_delay_inhibitor(writer);
+                }
+                dispatch_result?;
+            }
+            Some(LifecycleEvent::ShutdownCancelled) => {
+                writeln!(
+                    writer,
+                    "LG Buddy Lifecycle: logind PrepareForShutdown(false); shutdown cancelled."
+                )?;
+                if shutdown_inhibitor.take().is_some() {
+                    let _ = release_shutdown_delay_inhibitor(writer);
+                }
             }
             Some(_) => {
                 dispatcher.dispatch_lifecycle_event(writer, event)?;
@@ -495,6 +599,51 @@ fn release_lifecycle_sleep_delay_inhibitor<W: Write>(
 
     Ok(())
 }
+
+/// Acquire a logind `"shutdown"` delay inhibitor for `PrepareForShutdown`.
+fn acquire_shutdown_delay_inhibitor(
+    bus: &mut impl SessionBusClient,
+) -> Result<OwnedFd, crate::session_bus::SessionBusError> {
+    crate::sources::linux::logind::acquire_shutdown_delay_inhibitor(bus)
+}
+
+fn release_shutdown_delay_inhibitor<W: Write>(writer: &mut W) -> io::Result<()> {
+    writeln!(
+        writer,
+        "LG Buddy Lifecycle: Released logind shutdown delay inhibitor."
+    )?;
+    writer.flush()
+}
+
+/// Map logind's `PreparingForShutdownWithMetadata` type to a shutdown hint.
+///
+/// `"reboot"` means the TV should stay on; `"poweroff"` (or any other
+/// non-reboot shutdown) means it may be powered off. Returns `None` when the
+/// property is unavailable or unrecognized so the caller falls back to its
+/// reboot detector.
+fn shutdown_reboot_hint_for_pending_shutdown(
+    bus: &mut impl SessionBusClient,
+) -> Option<crate::lifecycle::ShutdownRebootHint> {
+    use crate::lifecycle::ShutdownRebootHint;
+
+    match crate::sources::linux::logind::shutdown_operation_type(bus) {
+        Ok(Some(operation_type)) if operation_type.eq_ignore_ascii_case("reboot") => {
+            Some(ShutdownRebootHint::Reboot)
+        }
+        Ok(Some(operation_type)) if operation_type.eq_ignore_ascii_case("poweroff") => {
+            Some(ShutdownRebootHint::PowerOff)
+        }
+        Ok(Some(operation_type)) => {
+            // Treat any other shutdown kind (e.g. "kexec", "halt") as a
+            // non-reboot shutdown: powering the TV off is appropriate.
+            let _ = operation_type;
+            Some(ShutdownRebootHint::PowerOff)
+        }
+        Ok(None) | Err(_) => None,
+    }
+}
+
+
 
 fn lifecycle_policy_enabled_from_config(config_path: &Path) -> Result<bool, SessionRunnerError> {
     let config = load_config(config_path).map_err(|err| SessionRunnerError::Failed {
@@ -1505,7 +1654,8 @@ mod tests {
     use std::fs;
     use std::io;
     use std::path::{Path, PathBuf};
-    use std::sync::{mpsc, Mutex, OnceLock};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     fn env_lock() -> &'static Mutex<()> {
@@ -1513,7 +1663,9 @@ mod tests {
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
-    #[derive(Debug, Default)]
+    type ShutdownHandler = dyn FnMut(&mut Vec<u8>, RuntimeEvent, Option<crate::lifecycle::ShutdownRebootHint>) -> Result<(), RunError> + Send;
+
+    #[derive(Default)]
     struct FakeActionExecutor {
         screen_off_calls: usize,
         screen_on_calls: usize,
@@ -1531,6 +1683,18 @@ mod tests {
         screen_on_error: Option<String>,
         before_sleep_error: Option<String>,
         after_resume_error: Option<String>,
+        before_shutdown: Option<Box<ShutdownHandler>>,
+    }
+
+    impl std::fmt::Debug for FakeActionExecutor {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("FakeActionExecutor")
+                .field("screen_off_calls", &self.screen_off_calls)
+                .field("screen_on_calls", &self.screen_on_calls)
+                .field("before_sleep_calls", &self.before_sleep_calls)
+                .field("after_resume_calls", &self.after_resume_calls)
+                .finish()
+        }
     }
 
     #[derive(Debug)]
@@ -1580,6 +1744,21 @@ mod tests {
             }
             Ok(self.after_resume_output.clone())
         }
+
+        fn before_shutdown<W: std::io::Write>(
+            &mut self,
+            writer: &mut W,
+            event: RuntimeEvent,
+            reboot_hint: Option<crate::lifecycle::ShutdownRebootHint>,
+        ) -> Result<(), RunError> {
+            let mut buffer = Vec::new();
+            match self.before_shutdown.as_mut() {
+                Some(handler) => handler(&mut buffer, event, reboot_hint)?,
+                None => buffer.extend_from_slice(b"before-shutdown output\n"),
+            }
+            writer.write_all(&buffer)?;
+            Ok(())
+        }
     }
 
     #[derive(Debug, Default)]
@@ -1596,6 +1775,7 @@ mod tests {
         inhibitor_write_fds: Vec<i32>,
         disable_config_after_signals: Option<PathBuf>,
         enable_config_after_idle: Option<PathBuf>,
+        shutdown_metadata: Option<&'static str>,
     }
 
     impl SessionBusClient for FakeSessionBus {
@@ -1640,6 +1820,25 @@ mod tests {
                 call.interface.to_string(),
                 call.member.to_string(),
             ));
+
+            if call.member == "Get" {
+                // Logind property read (e.g. PreparingForShutdownWithMetadata).
+                // Tests inject `shutdown_metadata`; default serves poweroff.
+                let property = match call.body.last() {
+                    Some(BusValue::String(property)) => property.as_str(),
+                    _ => "",
+                };
+                if property == "PreparingForShutdownWithMetadata" {
+                    let metadata = self.shutdown_metadata.unwrap_or(r#"{"type":"poweroff"}"#);
+                    return Ok(BusReply::new(vec![BusValue::Variant(Box::new(
+                        BusValue::String(metadata.to_string()),
+                    ))]));
+                }
+                return Ok(BusReply::new(vec![BusValue::Variant(Box::new(
+                    BusValue::Bool(false),
+                ))]));
+            }
+
             let mut pipe_fds = [0; 2];
             let pipe_result = unsafe { libc::pipe(pipe_fds.as_mut_ptr()) };
             assert_eq!(pipe_result, 0, "test pipe should be created");
@@ -1683,6 +1882,16 @@ mod tests {
             LOGIND_MANAGER_PATH,
             LOGIND_MANAGER_INTERFACE,
             "PrepareForSleep",
+        )
+        .with_sender(LOGIND_SERVICE_NAME)
+        .with_body(vec![BusValue::Bool(value)])
+    }
+
+    fn prepare_for_shutdown_signal(value: bool) -> BusSignal {
+        BusSignal::new(
+            LOGIND_MANAGER_PATH,
+            LOGIND_MANAGER_INTERFACE,
+            "PrepareForShutdown",
         )
         .with_sender(LOGIND_SERVICE_NAME)
         .with_body(vec![BusValue::Bool(value)])
@@ -1834,6 +2043,7 @@ system_sleep_wake_policy={policy}
             inhibitor_write_fds: Vec::new(),
             disable_config_after_signals: Some(config_path.clone()),
             enable_config_after_idle: None,
+            shutdown_metadata: None,
         };
         let mut output = Vec::new();
 
@@ -1850,7 +2060,7 @@ system_sleep_wake_policy={policy}
         assert!(output.contains("after-resume output"));
         assert!(!output.contains("diagnostic only"));
         assert!(!output.contains("stopping lifecycle monitor"));
-        assert_eq!(bus.signal_match_count, 1);
+        assert_eq!(bus.signal_match_count, 2);
         assert_eq!(
             bus.method_calls
                 .iter()
@@ -1859,6 +2069,157 @@ system_sleep_wake_policy={policy}
             vec!["Inhibit", "Inhibit"]
         );
         assert!(bus.disable_config_after_signals.is_some());
+        fs::remove_file(config_path).expect("remove lifecycle test config");
+        std::env::remove_var(super::LIFECYCLE_MONITOR_TEST_EVENT_LIMIT_ENV);
+    }
+
+    #[test]
+    fn prepare_for_shutdown_true_dispatches_shutdown_policy_with_reboot_hint() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::env::set_var(super::LIFECYCLE_MONITOR_TEST_EVENT_LIMIT_ENV, "1");
+
+        let config_path = unique_config_path("shutdown-requested");
+        write_lifecycle_config(&config_path, "enabled");
+        let recorded: Arc<Mutex<Vec<Option<crate::lifecycle::ShutdownRebootHint>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recorded_for_handler = Arc::clone(&recorded);
+        let executor = FakeActionExecutor {
+            before_shutdown: Some(Box::new(move |buffer, _event, reboot_hint| {
+                recorded_for_handler
+                    .lock()
+                    .expect("recorded lock")
+                    .push(reboot_hint);
+                buffer.extend_from_slice(b"before-shutdown output\n");
+                Ok(())
+            })),
+            ..FakeActionExecutor::default()
+        };
+        let mut bus = FakeLifecycleBus {
+            signals: VecDeque::from([prepare_for_shutdown_signal(true)]),
+            signal_match_count: 0,
+            method_calls: Vec::new(),
+            inhibitor_write_fds: Vec::new(),
+            disable_config_after_signals: None,
+            enable_config_after_idle: None,
+            shutdown_metadata: None,
+        };
+        let mut output = Vec::new();
+
+        run_lifecycle_monitor_with_bus(&mut output, executor, &config_path, &mut bus)
+            .expect("lifecycle loop exits cleanly after test event limit");
+
+        let output = String::from_utf8(output).expect("utf8");
+        assert!(output.contains("PrepareForShutdown(true)"), "output: {output}");
+        assert!(output.contains("Acquired logind shutdown delay inhibitor"));
+        assert!(output.contains("before-shutdown output"));
+        assert!(output.contains("Released logind shutdown delay inhibitor"));
+        assert_eq!(bus.signal_match_count, 2);
+        assert_eq!(
+            *recorded.lock().expect("recorded lock"),
+            vec![Some(crate::lifecycle::ShutdownRebootHint::PowerOff)]
+        );
+        assert_eq!(
+            bus.method_calls
+                .iter()
+                .map(|(_, _, _, member)| member.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Inhibit", "Inhibit", "Get"]
+        );
+        fs::remove_file(config_path).expect("remove lifecycle test config");
+        std::env::remove_var(super::LIFECYCLE_MONITOR_TEST_EVENT_LIMIT_ENV);
+    }
+
+    #[test]
+    fn prepare_for_shutdown_passes_reboot_hint_when_logind_reports_reboot() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::env::set_var(super::LIFECYCLE_MONITOR_TEST_EVENT_LIMIT_ENV, "1");
+
+        let config_path = unique_config_path("shutdown-reboot");
+        write_lifecycle_config(&config_path, "enabled");
+        let recorded: Arc<Mutex<Vec<Option<crate::lifecycle::ShutdownRebootHint>>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let recorded_for_handler = Arc::clone(&recorded);
+        let executor = FakeActionExecutor {
+            before_shutdown: Some(Box::new(move |_buffer, _event, reboot_hint| {
+                recorded_for_handler
+                    .lock()
+                    .expect("recorded lock")
+                    .push(reboot_hint);
+                Ok(())
+            })),
+            ..FakeActionExecutor::default()
+        };
+        let mut bus = FakeLifecycleBus {
+            signals: VecDeque::from([prepare_for_shutdown_signal(true)]),
+            signal_match_count: 0,
+            method_calls: Vec::new(),
+            inhibitor_write_fds: Vec::new(),
+            disable_config_after_signals: None,
+            enable_config_after_idle: None,
+            shutdown_metadata: Some(r#"{"type":"reboot"}"#),
+        };
+        let mut output = Vec::new();
+
+        run_lifecycle_monitor_with_bus(&mut output, executor, &config_path, &mut bus)
+            .expect("lifecycle loop exits cleanly after test event limit");
+
+        assert_eq!(
+            *recorded.lock().expect("recorded lock"),
+            vec![Some(crate::lifecycle::ShutdownRebootHint::Reboot)]
+        );
+        fs::remove_file(config_path).expect("remove lifecycle test config");
+        std::env::remove_var(super::LIFECYCLE_MONITOR_TEST_EVENT_LIMIT_ENV);
+    }
+
+    #[test]
+    fn prepare_for_shutdown_false_does_not_dispatch_shutdown_policy() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::env::set_var(super::LIFECYCLE_MONITOR_TEST_EVENT_LIMIT_ENV, "1");
+
+        let config_path = unique_config_path("shutdown-cancelled");
+        write_lifecycle_config(&config_path, "enabled");
+        let called = Arc::new(AtomicBool::new(false));
+        let called_for_handler = Arc::clone(&called);
+        let executor = FakeActionExecutor {
+            before_shutdown: Some(Box::new(move |_buffer, _event, _hint| {
+                called_for_handler.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+            ..FakeActionExecutor::default()
+        };
+        let mut bus = FakeLifecycleBus {
+            signals: VecDeque::from([prepare_for_shutdown_signal(false)]),
+            signal_match_count: 0,
+            method_calls: Vec::new(),
+            inhibitor_write_fds: Vec::new(),
+            disable_config_after_signals: None,
+            enable_config_after_idle: None,
+            shutdown_metadata: None,
+        };
+        let mut output = Vec::new();
+
+        run_lifecycle_monitor_with_bus(&mut output, executor, &config_path, &mut bus)
+            .expect("lifecycle loop exits cleanly after test event limit");
+
+        let output = String::from_utf8(output).expect("utf8");
+        assert!(output.contains("PrepareForShutdown(false)"));
+        assert!(output.contains("shutdown cancelled"));
+        assert!(!called.load(Ordering::SeqCst));
+        // Only the idle sleep inhibitor is acquired; no shutdown inhibitor or
+        // property read happens for a cancelled shutdown.
+        assert_eq!(
+            bus.method_calls
+                .iter()
+                .map(|(_, _, _, member)| member.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Inhibit"]
+        );
         fs::remove_file(config_path).expect("remove lifecycle test config");
         std::env::remove_var(super::LIFECYCLE_MONITOR_TEST_EVENT_LIMIT_ENV);
     }
@@ -1883,6 +2244,7 @@ system_sleep_wake_policy={policy}
             inhibitor_write_fds: Vec::new(),
             disable_config_after_signals: None,
             enable_config_after_idle: None,
+            shutdown_metadata: None,
         };
         let mut output = Vec::new();
 
@@ -1894,7 +2256,7 @@ system_sleep_wake_policy={policy}
         assert!(output.contains("skipping lifecycle event"));
         assert!(!output.contains("System resumed from sleep"));
         assert!(!output.contains("after-resume output"));
-        assert_eq!(bus.signal_match_count, 1);
+        assert_eq!(bus.signal_match_count, 2);
         assert!(bus.method_calls.is_empty());
         fs::remove_file(config_path).expect("remove lifecycle test config");
         std::env::remove_var(super::LIFECYCLE_MONITOR_TEST_EVENT_LIMIT_ENV);
@@ -1917,6 +2279,7 @@ system_sleep_wake_policy={policy}
             inhibitor_write_fds: Vec::new(),
             disable_config_after_signals: None,
             enable_config_after_idle: Some(config_path.clone()),
+            shutdown_metadata: None,
         };
         let mut output = Vec::new();
 
@@ -1926,7 +2289,7 @@ system_sleep_wake_policy={policy}
         let output = String::from_utf8(output).expect("utf8");
         assert!(output.contains("Using logind system lifecycle source"));
         assert!(output.contains("Acquired logind sleep delay inhibitor"));
-        assert_eq!(bus.signal_match_count, 1);
+        assert_eq!(bus.signal_match_count, 2);
         assert_eq!(
             bus.method_calls
                 .iter()
