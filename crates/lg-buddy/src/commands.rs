@@ -485,6 +485,10 @@ pub fn run_prepare_for_shutdown<W: Write>(
         TvClientBuildOptions::production(),
     )?;
     let sleeper = ThreadSleeper;
+    let reboot_hint = match reboot_hint {
+        Some(hint) => Some(hint),
+        None => fallback_reboot_hint(),
+    };
     lifecycle::run_shutdown_for_prepare_for_shutdown(
         writer,
         &config,
@@ -493,6 +497,19 @@ pub fn run_prepare_for_shutdown<W: Write>(
         reboot_hint,
     )
     .map(|_| ())
+}
+
+/// Reboot detection fallback for lifecycle shutdown handling when logind did
+/// not report an operation type (elogind returns `PreparingForShutdownWithMetadata`
+/// without a `"type"` entry). Uses the same `systemctl list-jobs` shim /
+/// `lg-buddy-power` marker check as the CLI `shutdown` command.
+fn fallback_reboot_hint() -> Option<lifecycle::ShutdownRebootHint> {
+    let detector = SystemctlRebootDetector::default();
+    match lifecycle::RebootDetector::is_reboot_pending(&detector) {
+        Ok(true) => Some(lifecycle::ShutdownRebootHint::Reboot),
+        Ok(false) => Some(lifecycle::ShutdownRebootHint::PowerOff),
+        Err(_) => None,
+    }
 }
 
 pub fn run_screen_on<W: Write>(writer: &mut W) -> Result<(), RunError> {

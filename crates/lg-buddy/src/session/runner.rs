@@ -510,9 +510,13 @@ fn run_lifecycle_monitor_with_bus<W: Write, E: SessionActionExecutor>(
                             )?;
                         }
                         Err(err) => {
+                            // elogind/logind refuse a new delay inhibitor once
+                            // the shutdown is already in progress ("operation
+                            // inhibition ... already running"). Not fatal: we
+                            // still run the TV decision immediately.
                             writeln!(
                                 writer,
-                                "LG Buddy Lifecycle: could not acquire logind shutdown delay inhibitor: {err}"
+                                "LG Buddy Lifecycle: shutdown delay inhibitor unavailable (continuing without it): {err}"
                             )?;
                         }
                     }
